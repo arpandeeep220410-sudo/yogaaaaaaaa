@@ -22,8 +22,8 @@ from telegram.ext import (
 # ════════════════════════════════════════════════════════════════════
 # CONFIG
 # ════════════════════════════════════════════════════════════════════
-BOT_TOKEN = "8761125429:AAHyLnzbzSwLyVpe0SPVJ7U0XJoi9FE9nSM"
-ADMIN_ID  = 7878108717
+BOT_TOKEN = "9138604591:AAE6I1RSTIrW9MY_KxAu-Pnnl0mhiURvAXQ"
+ADMIN_ID  = "1856777407"
 DATA_FILE = "habit_bot_data.json"
 _BOT_USERNAME = ""
 

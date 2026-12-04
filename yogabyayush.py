@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """
 Habit.Yoga Auto Referral Bot — Firebase Edition
-Sequential 5-number batches per Firebase, auto-switch to next Firebase, Stop button.
+- Scans all panels first, then processes panel-by-panel
+- 5-number chunks with parallel batch workers (default 5, configurable up to 10)
+- Skips already registered numbers automatically
+- Live updating blockquote progress tracker + Stop button
 """
 
 import os, re, json, uuid, asyncio, logging, random, time, base64
 from urllib.parse import urlparse, parse_qs
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Tuple
 
 import aiofiles
 import aiohttp
@@ -26,10 +29,12 @@ BOT_TOKEN = os.getenv(
     "BOT_TOKEN",
     "9138604591:AAE6I1RSTIrW9MY_KxAu-Pnnl0mhiURvAXQ"
 ).strip()
-ADMIN_ID  = int(os.getenv("ADMIN_ID", "1856777407"))
+ADMIN_ID = int(os.getenv("ADMIN_ID", "1856777407"))
 DATA_FILE = os.getenv("DATA_FILE", "habit_bot_data.json")
-BATCH_SIZE = 5
-_BOT_USERNAME = "@fiveeerssbot"
+
+BATCH_SIZE = 5            # 5 numbers per batch
+PARALLEL_BATCHES = 5      # 5 parallel batches (set to 10 if you want 10 parallel batches)
+_BOT_USERNAME = ""
 
 REGISTER_URL = "https://auth-service.habuild.in/public/user/v1/register-user"
 LOGIN_URL    = "https://auth-service.habuild.in/public/auth/v1/login"
@@ -67,21 +72,20 @@ def em(i: str, fb: str = "•") -> str:
     return f'<tg-emoji emoji-id="{i}">{fb}</tg-emoji>'
 
 # ════════════════════════════════════════════════════════════════════
-# DATA & RUNTIME RUN STATE
+# DATA & RUNTIME STATE
 # ════════════════════════════════════════════════════════════════════
 _data: dict = {
     "settings": {
         "global_panels": [],
         "fixed_refer_code": "",
         "force_fixed_code": False,
-        "max_per_run": BATCH_SIZE,
+        "max_per_run": 0,          # 0 = all scanned numbers across panels
+        "parallel_batches": PARALLEL_BATCHES,
         "otp_timeout": 45,
     },
     "users": {},
 }
 _lock = asyncio.Lock()
-
-# Track active workflow stop flags per user_id
 _stop_flags: Dict[int, asyncio.Event] = {}
 _running_users: set = set()
 
@@ -101,7 +105,8 @@ async def load_data():
     s = _data.setdefault("settings", {})
     for k, v in {
         "global_panels": [], "fixed_refer_code": "",
-        "force_fixed_code": False, "max_per_run": BATCH_SIZE, "otp_timeout": 45,
+        "force_fixed_code": False, "max_per_run": 0,
+        "parallel_batches": PARALLEL_BATCHES, "otp_timeout": 45,
     }.items():
         s.setdefault(k, v)
     _data.setdefault("users", {})
@@ -166,7 +171,7 @@ async def get_session():
     global _session
     if _session is None or _session.closed:
         _session = aiohttp.ClientSession(
-            connector=aiohttp.TCPConnector(limit=200, limit_per_host=50, ssl=False),
+            connector=aiohttp.TCPConnector(limit=250, limit_per_host=60, ssl=False),
             timeout=aiohttp.ClientTimeout(total=25, connect=10),
         )
     return _session
@@ -181,20 +186,20 @@ async def api_post(url, payload, extra_headers=None, retries=1):
                 logging.info(f"POST {url} -> {r.status}: {txt[:180]}")
                 if r.status in (200, 201):
                     try:
-                        return json.loads(txt), None
+                        return json.loads(txt), None, r.status
                     except Exception:
-                        return None, "invalid json"
+                        return None, "invalid json", r.status
                 if r.status == 429 and attempt < retries:
-                    await asyncio.sleep(5)
+                    await asyncio.sleep(4)
                     continue
-                return None, f"HTTP {r.status}: {txt[:140]}"
+                return None, f"HTTP {r.status}: {txt[:140]}", r.status
         except asyncio.TimeoutError:
             if attempt < retries:
                 await asyncio.sleep(2)
                 continue
-            return None, "timeout"
+            return None, "timeout", 0
         except Exception as e:
-            return None, str(e)
+            return None, str(e), 0
 
 async def api_register(phone, code, name, did, sid):
     intl_phone = fmt_phone(phone)
@@ -210,7 +215,7 @@ async def api_register(phone, code, name, did, sid):
 
 async def api_send_otp(phone, did, sid):
     intl_phone = fmt_phone(phone)
-    resp, err = await api_post(LOGIN_URL, {
+    resp, err, _ = await api_post(LOGIN_URL, {
         "method": "phone_otp", "otpChannel": "sms", "phoneNumber": intl_phone,
         "sourceData": {"type": "portal", "utm_source": "web_app"},
         "experimentMetaInfo": {"deviceId": did, "sessionId": sid},
@@ -226,11 +231,12 @@ async def api_send_otp(phone, did, sid):
 
 async def api_verify_otp(phone, ref, otp, did, sid):
     intl_phone = fmt_phone(phone)
-    return await api_post(VERIFY_URL, {
+    resp, err, _ = await api_post(VERIFY_URL, {
         "phone": intl_phone, "reference_code": ref, "otp": otp,
         "experimentMetaInfo": {"deviceId": did, "sessionId": sid},
         "registerUser": False,
     })
+    return resp, err
 
 # ════════════════════════════════════════════════════════════════════
 # FIREBASE
@@ -331,14 +337,14 @@ async def fetch_online_phones(fb_url: str):
             out.append({"client_id": cid, "phone": ph})
     return out
 
-async def poll_otp(fb_url, client_id, trigger_ms, timeout, stop_event: Optional[asyncio.Event] = None):
+async def poll_otp(fb_url, client_id, trigger_ms, timeout, stop_event: asyncio.Event):
     s = await get_session()
     steps = max(1, timeout // 2)
     for _ in range(steps):
-        if stop_event and stop_event.is_set():
+        if stop_event.is_set():
             return None
         await asyncio.sleep(2)
-        if stop_event and stop_event.is_set():
+        if stop_event.is_set():
             return None
         try:
             async with s.get(f"{fb_url}messages/{client_id}.json", timeout=10) as r:
@@ -374,6 +380,19 @@ def extract_code(text: str) -> Optional[str]:
     if re.match(r"^[a-zA-Z0-9_]{3,50}$", text):
         return text
     return None
+
+def is_already_registered(reg_resp: dict, err_msg: Optional[str]) -> bool:
+    if isinstance(reg_resp, dict):
+        try:
+            acc = reg_resp.get("result", {}).get("data", {}).get("account", {})
+            if acc.get("is_phone_number_verified"):
+                return True
+            if acc.get("id") and not acc.get("isNewUser", True):
+                return True
+        except Exception:
+            pass
+    combined = f"{json.dumps(reg_resp) if isinstance(reg_resp, dict) else ''} {err_msg or ''}".lower()
+    return any(k in combined for k in ("already exist", "already registered", "user exists", "exists"))
 
 # ════════════════════════════════════════════════════════════════════
 # KEYBOARDS
@@ -434,161 +453,213 @@ def kb_panels_mgmt(is_admin=False):
 ) = range(4)
 
 # ════════════════════════════════════════════════════════════════════
-# WORKFLOW CORE (5-by-5 per Firebase, Auto Next Firebase, Stop Support)
+# WORKFLOW CORE (Scan All -> Panel-by-Panel -> 5-Number Parallel Batches)
 # ════════════════════════════════════════════════════════════════════
-async def process_one(phone, fb_url, client_id, refer_code, otp_timeout, stop_event: asyncio.Event):
+async def process_one(phone, fb_url, client_id, refer_code, otp_timeout, stop_event: asyncio.Event) -> Tuple[str, str]:
+    """
+    Returns status in {"ok", "skipped", "fail"} and detail string.
+    """
     if stop_event.is_set():
-        return False, "stopped"
+        return "fail", "stopped"
 
     did, sid = rand_id(), rand_id()
-    reg, err = await api_register(phone, refer_code, rand_name(), did, sid)
+    reg, err, _ = await api_register(phone, refer_code, rand_name(), did, sid)
+    if is_already_registered(reg, err):
+        return "skipped", "already registered"
     if err:
-        return False, f"reg: {err}"
-    try:
-        acc = reg.get("result", {}).get("data", {}).get("account", {})
-        if acc.get("is_phone_number_verified"):
-            return False, "already registered"
-    except Exception:
-        pass
+        return "fail", f"reg: {err}"
 
     if stop_event.is_set():
-        return False, "stopped"
+        return "fail", "stopped"
 
     trigger_ms = int(time.time() * 1000)
     otp_did, otp_sid = rand_id(), rand_id()
     ref, err = await api_send_otp(phone, otp_did, otp_sid)
     if err:
-        return False, f"otp send: {err}"
+        return "fail", f"otp send: {err}"
 
     otp = await poll_otp(fb_url, client_id, trigger_ms, otp_timeout, stop_event)
     if stop_event.is_set():
-        return False, "stopped"
+        return "fail", "stopped"
     if not otp:
-        return False, "otp timeout"
+        return "fail", "otp timeout"
 
-    res, err = await api_verify_otp(phone, ref, otp, otp_did, otp_sid)
+    _, err = await api_verify_otp(phone, ref, otp, otp_did, otp_sid)
     if err:
-        return False, f"verify: {err}"
-    return True, "ok"
+        return "fail", f"verify: {err}"
+    return "ok", "verified"
 
 async def run_workflow_bg(bot, chat_id, uid, refer_code, panels, progress_msg, stop_event: asyncio.Event):
     otp_timeout = int(setting("otp_timeout", 45))
-    batch_size = BATCH_SIZE
-    ok = fail = attempts = 0
-    results = []
+    parallel_limit = max(1, min(10, int(setting("parallel_batches", PARALLEL_BATCHES) or PARALLEL_BATCHES)))
+    max_per_run = int(setting("max_per_run", 0) or 0)
+
+    ok = fail = skipped = processed = 0
+    current_panel_label = "Scanning..."
+    current_batch_info = "Idle"
+    recent_lines: List[str] = []
     stopped = False
+    last_edit = 0.0
+    edit_lock = asyncio.Lock()
 
-    _running_users.add(uid)
-    try:
-        for fb_idx, panel_url in enumerate(panels, 1):
-            if stop_event.is_set():
-                stopped = True
-                break
+    def render_live_poll(final_title: Optional[str] = None) -> str:
+        header = final_title or f"{em(E_BOLT)} <b>Live Referral Poll</b>"
+        feed = "\n".join(recent_lines[-8:]) if recent_lines else "Waiting for batch updates..."
+        return (
+            f"{header}\n"
+            f"<blockquote>"
+            f"<b>Panel:</b> {current_panel_label}\n"
+            f"<b>Mode:</b> {BATCH_SIZE} nums/batch × {parallel_limit} parallel\n"
+            f"<b>Batch:</b> {current_batch_info}\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"{em(E_CHECK)} Success: <b>{ok}</b>  |  "
+            f"⏭ Skip: <b>{skipped}</b>  |  "
+            f"{em(E_CROSS)} Fail: <b>{fail}</b>\n"
+            f"🎯 Processed: <b>{processed}</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"{feed}"
+            f"</blockquote>"
+        )
 
+    async def push_live_update(force: bool = False, final_title: Optional[str] = None):
+        nonlocal last_edit
+        async with edit_lock:
+            now = time.monotonic()
+            if not force and (now - last_edit) < 1.8:
+                return
+            last_edit = now
             try:
                 await progress_msg.edit_text(
-                    f"{em(E_BOLT)} Scanning Firebase <b>{fb_idx}/{len(panels)}</b>:\n"
-                    f"<code>{panel_url}</code>",
+                    render_live_poll(final_title=final_title),
                     parse_mode="HTML",
-                    reply_markup=kb_stop_inline(),
+                    reply_markup=None if final_title else kb_stop_inline(),
                 )
             except Exception:
                 pass
 
-            phones = await fetch_online_phones(panel_url)
-            if not phones:
-                continue
+    _running_users.add(uid)
+    try:
+        # Phase 1: Scan all panels first
+        scanned_by_panel: List[Tuple[int, str, List[dict]]] = []
+        total_scanned_phones = 0
+        for idx, p_url in enumerate(panels, 1):
+            if stop_event.is_set():
+                stopped = True
+                break
+            current_panel_label = f"Scanning {idx}/{len(panels)}"
+            current_batch_info = f"<code>{p_url[:36]}</code>"
+            await push_live_update(force=True)
+            phones = await fetch_online_phones(p_url)
+            scanned_by_panel.append((idx, p_url, phones))
+            total_scanned_phones += len(phones)
+            recent_lines.append(f"🔍 Panel {idx}: {len(phones)} online phone(s)")
 
-            # Process this Firebase in sequential chunks of 5 numbers
-            for chunk_start in range(0, len(phones), batch_size):
+        if max_per_run > 0 and total_scanned_phones > max_per_run:
+            remaining_cap = max_per_run
+            trimmed: List[Tuple[int, str, List[dict]]] = []
+            for idx, p_url, phones in scanned_by_panel:
+                if remaining_cap <= 0:
+                    trimmed.append((idx, p_url, []))
+                else:
+                    take = phones[:remaining_cap]
+                    remaining_cap -= len(take)
+                    trimmed.append((idx, p_url, take))
+            scanned_by_panel = trimmed
+
+        if not stopped and total_scanned_phones == 0:
+            await progress_msg.edit_text(
+                f"{em(E_CROSS)} Scanned {len(panels)} panel(s), koi online phone nahi mila.",
+                parse_mode="HTML",
+            )
+            return
+
+        # Phase 2: Process one panel at a time in 5-number chunks with parallel batch workers
+        batch_sem = asyncio.Semaphore(parallel_limit)
+        stats_lock = asyncio.Lock()
+
+        async def run_five_number_batch(panel_no: int, batch_no: int, chunk: List[dict]):
+            nonlocal ok, fail, skipped, processed, stopped
+            if stop_event.is_set():
+                stopped = True
+                return
+
+            async with batch_sem:
                 if stop_event.is_set():
                     stopped = True
-                    break
+                    return
 
-                chunk = phones[chunk_start:chunk_start + batch_size]
-                batch_no = (chunk_start // batch_size) + 1
-
-                for idx_in_batch, item in enumerate(chunk, 1):
+                for item in chunk:
                     if stop_event.is_set():
                         stopped = True
                         break
 
                     phone = item["phone"]
                     cid = item["client_id"]
-                    attempts += 1
+                    panel_url = item["panel_url"]
+                    status, detail = await process_one(
+                        phone, panel_url, cid, refer_code, otp_timeout, stop_event
+                    )
 
-                    try:
-                        await progress_msg.edit_text(
-                            f"{em(E_FIRE)} Firebase <b>{fb_idx}/{len(panels)}</b> | Batch <b>#{batch_no}</b> (<b>{idx_in_batch}/{len(chunk)}</b>)\n"
-                            f"📱 Processing: <code>{fmt_phone(phone)}</code>\n"
-                            f"{em(E_CHECK)} OK: <b>{ok}</b>  {em(E_CROSS)} Fail: <b>{fail}</b>",
-                            parse_mode="HTML",
-                            reply_markup=kb_stop_inline(),
-                        )
-                    except Exception:
-                        pass
+                    async with stats_lock:
+                        processed += 1
+                        if status == "ok":
+                            ok += 1
+                            recent_lines.append(f"✅ <code>{fmt_phone(phone)}</code> (P{panel_no}·B{batch_no}) — {detail}")
+                        elif status == "skipped":
+                            skipped += 1
+                            recent_lines.append(f"⏭ <code>{fmt_phone(phone)}</code> (P{panel_no}·B{batch_no}) — skipped")
+                        else:
+                            fail += 1
+                            recent_lines.append(f"❌ <code>{fmt_phone(phone)}</code> (P{panel_no}·B{batch_no}) — {detail}")
 
-                    success, msg = await process_one(phone, panel_url, cid, refer_code, otp_timeout, stop_event)
-                    if success:
-                        ok += 1
-                    else:
-                        fail += 1
-                    results.append((phone, success, msg))
-
+                    await push_live_update(force=False)
                     if stop_event.is_set():
                         stopped = True
                         break
+                    await asyncio.sleep(random.uniform(1.0, 2.0))
 
-                    # Brief pause between numbers to reduce rate limits
-                    await asyncio.sleep(random.uniform(1.5, 2.5))
-
-                if stopped:
-                    break
-
-                # After completing a batch of 5 in this Firebase, check if more phones exist in same Firebase
-                remaining_in_panel = len(phones) - (chunk_start + len(chunk))
-                if remaining_in_panel > 0 and not stop_event.is_set():
-                    try:
-                        await progress_msg.edit_text(
-                            f"{em(E_CHECK)} Batch <b>#{batch_no}</b> (5 numbers) complete.\n"
-                            f"{em(E_HOUR)} <b>{remaining_in_panel}</b> more number(s) in current Firebase — starting next 5...",
-                            parse_mode="HTML",
-                            reply_markup=kb_stop_inline(),
-                        )
-                    except Exception:
-                        pass
-                    await asyncio.sleep(2)
-
-            if stopped:
+        for panel_no, panel_url, phones in scanned_by_panel:
+            if stop_event.is_set():
+                stopped = True
                 break
+            if not phones:
+                continue
+
+            current_panel_label = f"<b>{panel_no}/{len(scanned_by_panel)}</b> (<code>{panel_url[:32]}</code>)"
+            chunks = [
+                [
+                    {
+                        "phone": item["phone"],
+                        "client_id": item["client_id"],
+                        "panel_url": panel_url,
+                    }
+                    for item in phones[i:i + BATCH_SIZE]
+                ]
+                for i in range(0, len(phones), BATCH_SIZE)
+            ]
+
+            current_batch_info = f"{len(chunks)} batch(es) of {BATCH_SIZE} ({len(phones)} phones)"
+            await push_live_update(force=True)
+
+            tasks = [
+                asyncio.create_task(run_five_number_batch(panel_no, b_idx, ch))
+                for b_idx, ch in enumerate(chunks, 1)
+            ]
+            await asyncio.gather(*tasks)
 
         u = get_user(uid)
         u["total_success"] = u.get("total_success", 0) + ok
-        u["total_attempts"] = u.get("total_attempts", 0) + attempts
+        u["total_attempts"] = u.get("total_attempts", 0) + processed
         await save_data()
 
-        header_icon = em(E_WARN) if stopped else em(E_PARTY)
-        title = "<b>Workflow Stopped</b>" if stopped else "<b>Workflow Complete</b>"
-        lines = [
-            f"{header_icon} {title}\n",
-            f"{em(E_CHECK)} Success: <b>{ok}</b>",
-            f"{em(E_CROSS)} Failed : <b>{fail}</b>",
-            f"🎯 Processed: <b>{attempts}</b>\n",
-            f"<b>Results:</b>",
-        ]
-        for ph, okk, msg in results[-30:]:
-            icon = em(E_CHECK) if okk else em(E_CROSS)
-            lines.append(f"{icon} <code>{fmt_phone(ph)}</code> — {msg}")
-        if len(results) > 30:
-            lines.append(f"... +{len(results)-30} earlier items")
-        text = "\n".join(lines)
-        try:
-            await progress_msg.edit_text(text, parse_mode="HTML")
-        except Exception:
-            try:
-                await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=main_menu(uid))
-            except Exception:
-                pass
+        final_heading = (
+            f"{em(E_WARN)} <b>Live Poll Stopped</b>"
+            if stopped else
+            f"{em(E_PARTY)} <b>Live Poll Complete</b>"
+        )
+        current_batch_info = "Stopped" if stopped else "Finished"
+        await push_live_update(force=True, final_title=final_heading)
+
     finally:
         _running_users.discard(uid)
         _stop_flags.pop(uid, None)
@@ -601,13 +672,14 @@ async def send_menu(target, ctx, uid, edit=False):
     name = u.get("name") or "Dost"
     rc = u.get("refer_code") or "—"
     panels = all_panels_for(uid)
+    p_batches = max(1, min(10, int(setting("parallel_batches", PARALLEL_BATCHES) or PARALLEL_BATCHES)))
     text = (
         f"{em(E_FIRE)} <b>Habit.Yoga Auto Referral</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"👤 <b>{name}</b>\n"
         f"📝 Refer Code: <code>{rc}</code>\n"
         f"📡 Panels: <b>{len(panels)}</b>\n"
-        f"🔢 Batch: <b>{BATCH_SIZE}</b> / Firebase\n"
+        f"⚡ Batch: <b>{BATCH_SIZE}</b> nums × <b>{p_batches}</b> parallel\n"
         f"{em(E_CHECK)} Success: <b>{u.get('total_success',0)}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"👇 Option choose karo:"
@@ -696,7 +768,8 @@ async def btn_run(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     _stop_flags[uid] = stop_ev
 
     progress_msg = await update.message.reply_text(
-        f"{em(E_HOUR)} Starting 5-by-5 workflow across {len(panels)} panel(s)...",
+        f"{em(E_BOLT)} <b>Live Referral Poll</b>\n"
+        f"<blockquote>Scanning {len(panels)} panel(s)...</blockquote>",
         parse_mode="HTML",
         reply_markup=kb_stop_inline(),
     )
@@ -711,7 +784,7 @@ async def btn_stop(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if uid in _running_users and ev:
         ev.set()
         await update.message.reply_text(
-            f"{em(E_WARN)} Stop signal bhej diya gaya hai. Current step ke baad workflow ruk jayega...",
+            f"{em(E_WARN)} Stop signal bhej diya gaya hai. Live poll ruk raha hai...",
             parse_mode="HTML", reply_markup=main_menu(uid),
         )
     else:
@@ -755,15 +828,11 @@ async def btn_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     text = (
         f"{em(E_GEM)} <b>Help</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"<b>Steps:</b>\n"
         f"1. {BTN_MYCODE} -> habit.yoga code save karo\n"
-        f"2. {BTN_PANELS} -> apna firebase add karo (optional)\n"
-        f"3. {BTN_RUN} -> ek Firebase se 5-5 numbers complete karta hai\n"
-        f"4. {BTN_STOP} -> chalte workflow ko rokne ke liye\n\n"
-        f"<b>Flow:</b>\n"
-        f"- Ek Firebase ke 5 numbers par kaam complete karta hai\n"
-        f"- Usi Firebase mein aur numbers hon toh agle 5 uthata hai\n"
-        f"- Khatam ho jane par agle Firebase panel par jaata hai"
+        f"2. {BTN_PANELS} -> 1 ya multiple Firebase panels add karo\n"
+        f"3. {BTN_RUN} -> pehle sab panels scan honge, phir ek-ek panel ke 5-5 ke batches parallel chalenge\n"
+        f"4. Already registered numbers auto-skip honge\n"
+        f"5. {BTN_STOP} -> chalte live poll ko rokne ke liye"
     )
     await update.message.reply_text(
         text, parse_mode="HTML", reply_markup=main_menu(update.effective_user.id)
@@ -785,7 +854,7 @@ async def callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             ev.set()
             try:
                 await q.edit_message_text(
-                    f"{em(E_WARN)} Stopping workflow...",
+                    f"{em(E_WARN)} <b>Stopping workflow...</b>",
                     parse_mode="HTML",
                 )
             except Exception:
@@ -1154,7 +1223,7 @@ async def adm_receive_broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
 # ════════════════════════════════════════════════════════════════════
-# CANCEL / UNKNOWN
+# CANCEL / UNKNOWN / ERROR
 # ════════════════════════════════════════════════════════════════════
 async def cancel_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
@@ -1166,6 +1235,9 @@ async def unknown(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "👇 Button se select karo:", reply_markup=main_menu(update.effective_user.id)
     )
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logging.error(f"Exception while handling update: {context.error}")
 
 # ════════════════════════════════════════════════════════════════════
 # SETUP
@@ -1250,6 +1322,7 @@ def main():
     app.add_handler(MessageHandler(filters.Regex(f"^{re.escape(BTN_ADMIN)}$"), btn_admin_panel))
     app.add_handler(CallbackQueryHandler(callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, unknown))
+    app.add_error_handler(on_error)
 
     print(f"🚀 Running. Admin ID: {ADMIN_ID}")
     app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)

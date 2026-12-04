@@ -1,0 +1,6 @@
+# Habit.Yoga Auto Referral Bot — Dependencies
+# Install: pip install -r requirements.txt
+
+python-telegram-bot[job-queue]==21.6
+aiohttp==3.10.10
+aiofiles==24.1.0

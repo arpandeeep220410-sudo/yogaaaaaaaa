@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """
-Habit.Yoga Auto Referral Bot — Firebase Edition
-No bot-refer system. Manual refer code + Firebase auto workflow.
+Habit.Yoga Auto Referral Bot — Firebase Edition (Fixed)
 """
 
 import os, re, json, uuid, asyncio, logging, random, time, base64
@@ -22,10 +21,10 @@ from telegram.ext import (
 # ════════════════════════════════════════════════════════════════════
 # CONFIG
 # ════════════════════════════════════════════════════════════════════
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9138604591:AAE6I1RSTIrW9MY_KxAu-Pnnl0mhiURvAXQ").strip()
-ADMIN_ID  = int(os.getenv("ADMIN_ID", "1856777407"))
-DATA_FILE = os.getenv("DATA_FILE", "habit_bot_data.json")
-_BOT_USERNAME = ""
+BOT_TOKEN = "9138604591:AAE6I1RSTIrW9MY_KxAu-Pnnl0mhiURvAXQ"
+ADMIN_ID  = "1856777407"
+DATA_FILE = "habit_bot_data.json"
+_BOT_USERNAME = "@fiveeerssbot"
 
 REGISTER_URL = "https://auth-service.habuild.in/public/user/v1/register-user"
 LOGIN_URL    = "https://auth-service.habuild.in/public/auth/v1/login"
@@ -46,7 +45,7 @@ HEADERS = {
 }
 
 # ════════════════════════════════════════════════════════════════════
-# EMOJI IDS (tg-emoji, HTML parse mode)
+# EMOJI IDS
 # ════════════════════════════════════════════════════════════════════
 E_CHECK = "6267008582294705964"
 E_CROSS = "6267000941547885720"
@@ -79,12 +78,9 @@ _lock = asyncio.Lock()
 
 async def load_data():
     global _data
-    parent_dir = os.path.dirname(os.path.abspath(DATA_FILE))
-    if parent_dir:
-        os.makedirs(parent_dir, exist_ok=True)
     if os.path.exists(DATA_FILE):
         try:
-            async with aiofiles.open(DATA_FILE, "r", encoding="utf-8") as f:
+            async with aiofiles.open(DATA_FILE, "r") as f:
                 loaded = json.loads(await f.read())
             if isinstance(loaded, dict):
                 _data = loaded
@@ -97,17 +93,12 @@ async def load_data():
     }.items():
         s.setdefault(k, v)
     _data.setdefault("users", {})
-    logging.info(f"Data loaded from {DATA_FILE} (users={len(_data.get('users', {}))})")
 
 async def save_data():
     async with _lock:
         try:
-            parent_dir = os.path.dirname(os.path.abspath(DATA_FILE))
-            if parent_dir:
-                os.makedirs(parent_dir, exist_ok=True)
-            async with aiofiles.open(DATA_FILE, "w", encoding="utf-8") as f:
+            async with aiofiles.open(DATA_FILE, "w") as f:
                 await f.write(json.dumps(_data, indent=2, ensure_ascii=False))
-            logging.info(f"Data saved to {DATA_FILE}")
         except Exception as e:
             logging.error(f"save failed: {e}")
 
@@ -139,8 +130,7 @@ def all_panels_for(uid: int) -> List[str]:
     seen, out = set(), []
     for p in list(setting("global_panels", [])) + list(u.get("own_panels", [])):
         if p and p not in seen:
-            seen.add(p)
-            out.append(p)
+            seen.add(p); out.append(p)
     return out
 
 # ════════════════════════════════════════════════════════════════════
@@ -163,26 +153,18 @@ async def api_post(url, payload, extra_headers=None):
     try:
         async with s.post(url, json=payload, headers=h) as r:
             txt = await r.text()
-            logging.info(f"POST {url} -> {r.status}: {txt[:180]}")
             if r.status in (200, 201):
-                try:
-                    return json.loads(txt), None
-                except Exception:
-                    return None, "invalid json"
+                try: return json.loads(txt), None
+                except: return None, "invalid json"
             return None, f"HTTP {r.status}: {txt[:140]}"
-    except asyncio.TimeoutError:
-        return None, "timeout"
-    except Exception as e:
-        return None, str(e)
+    except asyncio.TimeoutError: return None, "timeout"
+    except Exception as e: return None, str(e)
 
 async def api_register(phone, code, name, did, sid):
     return await api_post(REGISTER_URL, {
         "name": name, "phoneNumber": phone, "referredBy": code,
-        "sourceData": {
-            "type": "Referral",
-            "refererurl": f"https://habit.yoga/{code}",
-            "timezone": "Asia/Kolkata",
-        },
+        "sourceData": {"type": "Referral", "refererurl": f"https://habit.yoga/{code}",
+                       "timezone": "Asia/Kolkata"},
         "experimentMetaInfo": {"deviceId": did, "sessionId": sid},
     }, {"authorization": "Bearer"})
 
@@ -193,12 +175,10 @@ async def api_send_otp(phone, did, sid):
         "experimentMetaInfo": {"deviceId": did, "sessionId": sid},
         "registerUser": False,
     })
-    if err:
-        return None, err
+    if err: return None, err
     if resp and resp.get("message") == "OTP sent to your phone":
         ref = resp.get("data", {}).get("refrence_code")
-        if ref:
-            return ref, None
+        if ref: return ref, None
     return None, (resp or {}).get("message", "no refrence_code")
 
 async def api_verify_otp(phone, ref, otp, did, sid):
@@ -212,18 +192,15 @@ async def api_verify_otp(phone, ref, otp, did, sid):
 # FIREBASE
 # ════════════════════════════════════════════════════════════════════
 def parse_firebase_link(link: str) -> Optional[str]:
-    link = (link or "").strip()
-    if not link:
-        return None
-    if link.startswith(("http://", "https://")) and (
-        "firebaseio.com" in link or "firebasedatabase.app" in link
-    ):
+    link = link.strip()
+    if not link: return None
+    if link.startswith(("http://", "https://")) and \
+       ("firebaseio.com" in link or "firebasedatabase.app" in link):
         return link.rstrip("/") + "/"
     p = urlparse(link)
     qs = parse_qs(p.query)
     enc = qs.get("s", [None])[0]
-    if not enc:
-        return None
+    if not enc: return None
     try:
         enc += "=" * (-len(enc) % 4)
         dec = base64.b64decode(enc).decode("utf-8").split("|")[0].strip()
@@ -234,54 +211,41 @@ def parse_firebase_link(link: str) -> Optional[str]:
         return None
 
 def is_online(d) -> bool:
-    if not isinstance(d, dict):
-        return False
+    if not isinstance(d, dict): return False
     for k in ("status", "state", "online", "isOnline", "connected", "isConnected"):
         v = d.get(k)
-        if v is True or v == 1:
-            return True
+        if v is True or v == 1: return True
         if isinstance(v, str) and v.strip().lower() in {
-            "true", "online", "connected", "active", "ready"
-        }:
+            "true", "online", "connected", "active", "ready"}:
             return True
     return False
 
 def extract_phone(dev_msgs) -> Optional[str]:
-    if not isinstance(dev_msgs, dict):
-        return None
     pats = [
         (re.compile(r"\b(?:\+91|91|0)?([6-9]\d{9})\b"), 10),
         (re.compile(r"\b(?:phone|mobile|number)[\s:]*([6-9]\d{9})\b", re.I), 15),
     ]
     counts = {}
     for m in dev_msgs.values():
-        if not isinstance(m, dict):
-            continue
+        if not isinstance(m, dict): continue
         txt = str(m.get("body") or m.get("message") or m.get("text") or "")
         for pat, sc in pats:
             for n in pat.findall(txt):
                 counts[n] = counts.get(n, 0) + sc
-    if not counts:
-        return None
+    if not counts: return None
     return max(counts, key=counts.get)
 
 def extract_otp(dev_msgs, trigger_ms) -> Optional[str]:
     for mid in reversed(list(dev_msgs.keys())):
         data = dev_msgs[mid]
-        if not isinstance(data, dict):
-            continue
+        if not isinstance(data, dict): continue
         try:
-            if int(mid) < (trigger_ms - 30000):
-                continue
-        except Exception:
-            pass
-        body = (
-            data.get("body") or data.get("message")
-            or data.get("text") or data.get("sms") or ""
-        )
-        m = re.search(r"(?<!\d)(\d{4}|\d{6})(?!\d)", str(body))
-        if m:
-            return m.group(0)
+            if int(mid) < (trigger_ms - 30000): continue
+        except: pass
+        body = (data.get("body") or data.get("message") or
+                data.get("text") or data.get("sms") or "")
+        m = re.search(r"(?<!\d)(\d{4}|\d{6})(?!\d)", body)
+        if m: return m.group(0)
     return None
 
 async def fetch_online_phones(fb_url: str):
@@ -294,12 +258,10 @@ async def fetch_online_phones(fb_url: str):
     except Exception as e:
         logging.warning(f"firebase fetch {fb_url}: {e}")
         return []
-    if not isinstance(clients, dict):
-        return []
+    if not isinstance(clients, dict): return []
     out, seen = [], set()
     for cid, cdata in clients.items():
-        if not is_online(cdata):
-            continue
+        if not is_online(cdata): continue
         dev = messages.get(str(cid), {}) if isinstance(messages, dict) else {}
         ph = extract_phone(dev)
         if ph and ph not in seen:
@@ -316,8 +278,7 @@ async def poll_otp(fb_url, client_id, trigger_ms, timeout):
                 msgs = await r.json()
             if isinstance(msgs, dict):
                 otp = extract_otp(msgs, trigger_ms)
-                if otp:
-                    return otp
+                if otp: return otp
         except Exception:
             continue
     return None
@@ -325,21 +286,16 @@ async def poll_otp(fb_url, client_id, trigger_ms, timeout):
 # ════════════════════════════════════════════════════════════════════
 # UTILS
 # ════════════════════════════════════════════════════════════════════
-NAMES = [
-    "Aarav", "Vivaan", "Aditya", "Vihaan", "Arjun", "Sai", "Shaurya", "Atharva",
-    "Yash", "Dhruv", "Kabir", "Reyansh", "Krishna", "Advik", "Pranav", "Rudra",
-    "Ishaan", "Dev", "Ansh", "Anaya", "Aaradhya", "Navya", "Myra", "Ananya",
-    "Diya", "Sara", "Ishita", "Aadhya", "Riya", "Raj", "Priya", "Amit", "Neha",
-]
+NAMES = ["Aarav","Vivaan","Aditya","Vihaan","Arjun","Sai","Shaurya","Atharva",
+         "Yash","Dhruv","Kabir","Reyansh","Krishna","Advik","Pranav","Rudra",
+         "Ishaan","Dev","Ansh","Anaya","Aaradhya","Navya","Myra","Ananya",
+         "Diya","Sara","Ishita","Aadhya","Riya","Raj","Priya","Amit","Neha"]
 
-def rand_id():
-    return str(uuid.uuid4())
-
-def rand_name():
-    return random.choice(NAMES)
+def rand_id(): return str(uuid.uuid4())
+def rand_name(): return random.choice(NAMES)
 
 def extract_code(text: str) -> Optional[str]:
-    text = (text or "").strip().rstrip("/")
+    text = text.strip().rstrip("/")
     if "habit.yoga/" in text:
         text = text.split("habit.yoga/")[-1].split("?")[0].split("/")[0]
     if re.match(r"^[a-zA-Z0-9_]{3,50}$", text):
@@ -363,12 +319,10 @@ def main_menu(uid):
         [BTN_MYCODE, BTN_PANELS],
         [BTN_STATS, BTN_HELP],
     ]
-    if uid == ADMIN_ID:
-        rows.append([BTN_ADMIN])
+    if uid == ADMIN_ID: rows.append([BTN_ADMIN])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
-def kb_inline(*rows):
-    return InlineKeyboardMarkup(rows)
+def kb_inline(*rows): return InlineKeyboardMarkup(rows)
 
 def kb_cancel():
     return kb_inline([InlineKeyboardButton("❌ Cancel", callback_data="cancel")])
@@ -396,9 +350,9 @@ def kb_panels_mgmt(is_admin=False):
 # STATES
 # ════════════════════════════════════════════════════════════════════
 (
-    ASK_CODE, ASK_PANEL_ADD,
-    ADM_ADD_PANEL, ADM_BROADCAST_MSG,
-) = range(4)
+    ASK_CODE, ASK_PANEL_ADD, ASK_PANEL_REM,
+    ADM_ADD_PANEL, ADM_REM_PANEL_IDX, ADM_SET_CODE, ADM_BROADCAST_MSG,
+) = range(7)
 
 # ════════════════════════════════════════════════════════════════════
 # WORKFLOW CORE
@@ -406,28 +360,22 @@ def kb_panels_mgmt(is_admin=False):
 async def process_one(phone, fb_url, client_id, refer_code, otp_timeout):
     did, sid = rand_id(), rand_id()
     reg, err = await api_register(phone, refer_code, rand_name(), did, sid)
-    if err:
-        return False, f"reg: {err}"
+    if err: return False, f"reg: {err}"
     try:
         acc = reg.get("result", {}).get("data", {}).get("account", {})
-        if acc.get("is_phone_number_verified"):
-            return False, "already registered"
-    except Exception:
-        pass
+        if acc.get("is_phone_number_verified"): return False, "already registered"
+    except Exception: pass
 
     trigger_ms = int(time.time() * 1000)
     otp_did, otp_sid = rand_id(), rand_id()
     ref, err = await api_send_otp(phone, otp_did, otp_sid)
-    if err:
-        return False, f"otp send: {err}"
+    if err: return False, f"otp send: {err}"
 
     otp = await poll_otp(fb_url, client_id, trigger_ms, otp_timeout)
-    if not otp:
-        return False, "otp timeout"
+    if not otp: return False, "otp timeout"
 
     res, err = await api_verify_otp(phone, ref, otp, otp_did, otp_sid)
-    if err:
-        return False, f"verify: {err}"
+    if err: return False, f"verify: {err}"
     return True, "ok"
 
 async def run_workflow_bg(bot, chat_id, uid, refer_code, panels, progress_msg):
@@ -472,10 +420,8 @@ async def run_workflow_bg(bot, chat_id, uid, refer_code, panels, progress_msg):
             success, msg = await process_one(phone, fb, cid, refer_code, otp_timeout)
         async with progress_lock:
             done += 1
-            if success:
-                ok += 1
-            else:
-                fail += 1
+            if success: ok += 1
+            else: fail += 1
             results.append((phone, success, msg))
             if done % 3 == 0 or done == total:
                 try:
@@ -484,22 +430,19 @@ async def run_workflow_bg(bot, chat_id, uid, refer_code, panels, progress_msg):
                         f"{em(E_CHECK)} OK: <b>{ok}</b>  {em(E_CROSS)} Fail: <b>{fail}</b>",
                         parse_mode="HTML",
                     )
-                except Exception:
-                    pass
+                except Exception: pass
 
     await asyncio.gather(*[one(*t) for t in targets])
 
     u = get_user(uid)
     u["total_success"] = u.get("total_success", 0) + ok
     u["total_attempts"] = u.get("total_attempts", 0) + total
-    await save_data()
+    asyncio.create_task(save_data())
 
-    lines = [
-        f"{em(E_PARTY)} <b>Workflow Complete</b>\n",
-        f"{em(E_CHECK)} Success: <b>{ok}</b>",
-        f"{em(E_CROSS)} Failed : <b>{fail}</b>\n",
-        f"<b>Results:</b>",
-    ]
+    lines = [f"{em(E_PARTY)} <b>Workflow Complete</b>\n",
+             f"{em(E_CHECK)} Success: <b>{ok}</b>",
+             f"{em(E_CROSS)} Failed : <b>{fail}</b>\n",
+             f"<b>Results:</b>"]
     for ph, okk, msg in results[:25]:
         icon = em(E_CHECK) if okk else em(E_CROSS)
         lines.append(f"{icon} <code>{ph}</code> — {msg}")
@@ -509,10 +452,8 @@ async def run_workflow_bg(bot, chat_id, uid, refer_code, panels, progress_msg):
     try:
         await progress_msg.edit_text(text, parse_mode="HTML")
     except Exception:
-        try:
-            await bot.send_message(chat_id, text, parse_mode="HTML")
-        except Exception:
-            pass
+        try: await bot.send_message(chat_id, text, parse_mode="HTML")
+        except Exception: pass
 
 # ════════════════════════════════════════════════════════════════════
 # MENU DISPLAY
@@ -533,10 +474,8 @@ async def send_menu(target, ctx, uid, edit=False):
         f"👇 Option choose karo:"
     )
     if edit and hasattr(target, "edit_text"):
-        try:
-            await target.edit_text(text, parse_mode="HTML")
-        except Exception:
-            pass
+        try: await target.edit_text(text, parse_mode="HTML")
+        except Exception: pass
     elif isinstance(target, int):
         await ctx.bot.send_message(target, text, parse_mode="HTML", reply_markup=main_menu(uid))
     else:
@@ -550,7 +489,7 @@ async def start_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = get_user(uid)
     if not u["name"]:
         u["name"] = update.effective_user.first_name or ""
-        await save_data()
+        asyncio.create_task(save_data())
     await send_menu(update.message, ctx, uid)
     return ConversationHandler.END
 
@@ -578,7 +517,7 @@ async def receive_code(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return ASK_CODE
     u = get_user(uid)
     u["refer_code"] = code
-    await save_data()
+    asyncio.create_task(save_data())
     await update.message.reply_text(
         f"{em(E_CHECK)} Refer code saved: <code>{code}</code>\n"
         f"{em(E_BOLT)} Ab {BTN_RUN} dabao!",
@@ -637,9 +576,8 @@ async def btn_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"{em(E_CHECK)} Success: <b>{u.get('total_success',0)}</b>\n"
         f"🎯 Attempts: <b>{u.get('total_attempts',0)}</b>"
     )
-    await update.message.reply_text(
-        text, parse_mode="HTML", reply_markup=main_menu(uid)
-    )
+    await update.message.reply_text(text, parse_mode="HTML",
+                                     reply_markup=main_menu(uid))
     return ConversationHandler.END
 
 async def btn_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -647,18 +585,20 @@ async def btn_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"{em(E_GEM)} <b>Help</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"<b>Steps:</b>\n"
-        f"1. {BTN_MYCODE} -> habit.yoga code save karo\n"
-        f"2. {BTN_PANELS} -> apna firebase add karo (optional)\n"
-        f"3. {BTN_RUN} -> auto workflow start\n\n"
+        f"1. {BTN_MYCODE} → habit.yoga code save karo\n"
+        f"2. {BTN_PANELS} → apna firebase add karo (optional)\n"
+        f"3. {BTN_RUN} → auto workflow start\n\n"
         f"<b>Bot kya karta hai:</b>\n"
-        f"- Firebase se online phones uthata hai\n"
-        f"- Habit.Yoga par register karta hai (aapke code se)\n"
-        f"- OTP Firebase se read karta hai\n"
-        f"- Verify karke refer complete karta hai"
+        f"• Firebase se online phones uthata hai\n"
+        f"• Habit.Yoga par register karta hai (aapke code se)\n"
+        f"• OTP Firebase se read karta hai\n"
+        f"• Verify karke refer complete karta hai\n\n"
+        f"<b>Notes:</b>\n"
+        f"• Admin ne fixed code force kiya ho to wahi use hoga\n"
+        f"• Global panels admin manage karta hai"
     )
-    await update.message.reply_text(
-        text, parse_mode="HTML", reply_markup=main_menu(update.effective_user.id)
-    )
+    await update.message.reply_text(text, parse_mode="HTML",
+                                     reply_markup=main_menu(update.effective_user.id))
     return ConversationHandler.END
 
 # ════════════════════════════════════════════════════════════════════
@@ -667,25 +607,23 @@ async def btn_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
-    data = q.data or ""
+    data = q.data
     uid = update.effective_user.id
-    logging.info(f"Callback uid={uid} data={data}")
 
     if data == "cancel":
-        try:
-            await q.edit_message_text("❌ Cancelled.")
-        except Exception:
-            pass
+        try: await q.edit_message_text("❌ Cancelled.")
+        except: pass
         await send_menu(q.message, ctx, uid, edit=False)
         return ConversationHandler.END
 
+    # ── user panel management ──
     if data == "usr_panel_add":
         await q.edit_message_text(
             f"{em(E_ARROW)} Firebase panel URL bhejo:\n"
             f"<code>https://xxx.firebaseio.com/</code>\n"
-            f"ya short link with <code>?s=</code>",
+            f"ya short link with <code>?s=</code>\n\n"
+            f"<i>(Ek saath multiple URLs bhi bhej sakte ho, line-by-line)</i>",
             parse_mode="HTML",
-            reply_markup=kb_cancel(),
         )
         return ASK_PANEL_ADD
 
@@ -695,12 +633,12 @@ async def callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not panels:
             await q.edit_message_text("Koi panel nahi hai.")
             return ConversationHandler.END
-        rows = [
-            [InlineKeyboardButton(f"🗑 {i+1}. {p[:40]}", callback_data=f"usr_del_{i}")]
-            for i, p in enumerate(panels)
-        ]
+        rows = [[InlineKeyboardButton(f"🗑 {i+1}. {p[:40]}",
+                                       callback_data=f"usr_del_{i}")]
+                for i, p in enumerate(panels)]
         rows.append([InlineKeyboardButton("🔙 Back", callback_data="usr_back")])
-        await q.edit_message_text("Kaunsa remove karna hai?", reply_markup=kb_inline(*rows))
+        await q.edit_message_text("Kaunsa remove karna hai?",
+                                    reply_markup=kb_inline(*rows))
         return ConversationHandler.END
 
     if data.startswith("usr_del_"):
@@ -709,7 +647,7 @@ async def callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         panels = u.get("own_panels", [])
         if 0 <= idx < len(panels):
             removed = panels.pop(idx)
-            await save_data()
+            asyncio.create_task(save_data())
             await q.edit_message_text(
                 f"{em(E_CHECK)} Removed:\n<code>{removed}</code>",
                 parse_mode="HTML",
@@ -717,28 +655,22 @@ async def callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
 
     if data == "usr_back":
-        try:
-            await q.edit_message_text("🔙 Back")
-        except Exception:
-            pass
+        await q.edit_message_text("🔙 Back")
         await send_menu(q.message, ctx, uid)
         return ConversationHandler.END
 
     if data == "usr_panel_list":
         panels = get_user(uid).get("own_panels", [])
-        lines = [f"{em(E_STAR)} <b>Your Panels ({len(panels)}):</b>\n"]
-        if not panels:
-            lines.append("<i>empty</i>")
+        lines = [f"{em(E_STAR)} <b>Your Panels:</b>\n"]
+        if not panels: lines.append("<i>empty</i>")
         for i, p in enumerate(panels, 1):
             lines.append(f"{i}. <code>{p}</code>")
-        try:
-            await q.edit_message_text(
-                "\n".join(lines), parse_mode="HTML", reply_markup=kb_panels_mgmt()
-            )
-        except Exception:
-            pass
+        try: await q.edit_message_text("\n".join(lines), parse_mode="HTML",
+                                        reply_markup=kb_panels_mgmt())
+        except: pass
         return ConversationHandler.END
 
+    # ── admin only ──
     if uid != ADMIN_ID:
         return ConversationHandler.END
 
@@ -752,9 +684,7 @@ async def callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if data == "adm_panel_add":
         await q.edit_message_text(
-            "Firebase panel URL bhejo (global):",
-            parse_mode="HTML",
-            reply_markup=kb_cancel(),
+            "Firebase panel URL bhejo (global):\n<i>(Multiple allowed)</i>", parse_mode="HTML",
         )
         return ADM_ADD_PANEL
 
@@ -763,10 +693,9 @@ async def callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not gp:
             await q.edit_message_text("Koi panel nahi.")
             return ConversationHandler.END
-        rows = [
-            [InlineKeyboardButton(f"🗑 {i+1}. {p[:40]}", callback_data=f"adm_del_{i}")]
-            for i, p in enumerate(gp)
-        ]
+        rows = [[InlineKeyboardButton(f"🗑 {i+1}. {p[:40]}",
+                                       callback_data=f"adm_del_{i}")]
+                for i, p in enumerate(gp)]
         rows.append([InlineKeyboardButton("🔙 Back", callback_data="adm_back")])
         await q.edit_message_text("Kaunsa remove?", reply_markup=kb_inline(*rows))
         return ConversationHandler.END
@@ -776,7 +705,7 @@ async def callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         gp = setting("global_panels", [])
         if 0 <= idx < len(gp):
             removed = gp.pop(idx)
-            await save_data()
+            asyncio.create_task(save_data())
             await q.edit_message_text(
                 f"{em(E_CHECK)} Removed: <code>{removed}</code>",
                 parse_mode="HTML",
@@ -786,17 +715,11 @@ async def callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if data == "adm_panel_list":
         gp = setting("global_panels", [])
         lines = [f"{em(E_STAR)} <b>Global Panels ({len(gp)}):</b>\n"]
-        for i, p in enumerate(gp, 1):
-            lines.append(f"{i}. <code>{p}</code>")
-        if not gp:
-            lines.append("<i>empty</i>")
-        try:
-            await q.edit_message_text(
-                "\n".join(lines), parse_mode="HTML",
-                reply_markup=kb_panels_mgmt(is_admin=True),
-            )
-        except Exception:
-            pass
+        for i, p in enumerate(gp, 1): lines.append(f"{i}. <code>{p}</code>")
+        if not gp: lines.append("<i>empty</i>")
+        try: await q.edit_message_text("\n".join(lines), parse_mode="HTML",
+                                        reply_markup=kb_panels_mgmt(is_admin=True))
+        except: pass
         return ConversationHandler.END
 
     if data == "adm_back":
@@ -815,7 +738,8 @@ async def callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"<code>/unforce</code> — disable (users use own)\n"
             f"<code>/clearcode</code> — clear",
             parse_mode="HTML",
-            reply_markup=kb_inline([InlineKeyboardButton("🔙 Back", callback_data="adm_back")]),
+            reply_markup=kb_inline(
+                [InlineKeyboardButton("🔙 Back", callback_data="adm_back")]),
         )
         return ConversationHandler.END
 
@@ -834,16 +758,15 @@ async def callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 break
         txt = "\n".join(lines)
         try:
-            await q.edit_message_text(
-                txt[:4000], parse_mode="HTML",
-                reply_markup=kb_inline([InlineKeyboardButton("🔙 Back", callback_data="adm_back")]),
-            )
+            await q.edit_message_text(txt[:4000], parse_mode="HTML",
+                reply_markup=kb_inline(
+                    [InlineKeyboardButton("🔙 Back", callback_data="adm_back")]))
         except Exception as e:
             await q.edit_message_text(f"Error: {e}")
         return ConversationHandler.END
 
     if data == "adm_broadcast":
-        await q.edit_message_text("Broadcast message bhejo:", reply_markup=kb_cancel())
+        await q.edit_message_text("Broadcast message bhejo:")
         return ADM_BROADCAST_MSG
 
     if data == "adm_stats":
@@ -859,15 +782,14 @@ async def callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"🎯 Total Attempts: <b>{total_a}</b>\n"
             f"🔒 Fixed Code: <b>{'ON' if setting('force_fixed_code') else 'OFF'}</b>",
             parse_mode="HTML",
-            reply_markup=kb_inline([InlineKeyboardButton("🔙 Back", callback_data="adm_back")]),
+            reply_markup=kb_inline(
+                [InlineKeyboardButton("🔙 Back", callback_data="adm_back")]),
         )
         return ConversationHandler.END
 
     if data == "adm_close":
-        try:
-            await q.edit_message_text("✅ Closed.")
-        except Exception:
-            pass
+        try: await q.edit_message_text("✅ Closed.")
+        except: pass
         return ConversationHandler.END
 
     return ConversationHandler.END
@@ -883,10 +805,9 @@ async def show_admin(q_or_msg, uid):
         f"📝 Code: <code>{setting('fixed_refer_code','') or '—'}</code>"
     )
     if hasattr(q_or_msg, "edit_message_text"):
-        try:
-            await q_or_msg.edit_message_text(text, parse_mode="HTML", reply_markup=kb_admin())
-        except Exception:
-            pass
+        try: await q_or_msg.edit_message_text(text, parse_mode="HTML",
+                                               reply_markup=kb_admin())
+        except Exception: pass
     else:
         await q_or_msg.reply_text(text, parse_mode="HTML", reply_markup=kb_admin())
 
@@ -908,8 +829,7 @@ async def btn_admin_panel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
 async def cmd_setcode(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
-        return
+    if update.effective_user.id != ADMIN_ID: return
     args = ctx.args or []
     if not args:
         await update.message.reply_text("Usage: /setcode yourcode")
@@ -920,7 +840,7 @@ async def cmd_setcode(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     _data["settings"]["fixed_refer_code"] = code
     _data["settings"]["force_fixed_code"] = True
-    await save_data()
+    asyncio.create_task(save_data())
     await update.message.reply_text(
         f"{em(E_CHECK)} Fixed code ON: <code>{code}</code>\n"
         f"Ab sab users yahi code use karenge.",
@@ -928,90 +848,89 @@ async def cmd_setcode(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     )
 
 async def cmd_unforce(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
-        return
+    if update.effective_user.id != ADMIN_ID: return
     _data["settings"]["force_fixed_code"] = False
-    await save_data()
+    asyncio.create_task(save_data())
     await update.message.reply_text(
         f"{em(E_CHECK)} Fixed mode OFF. Users apna code use karenge.",
         parse_mode="HTML",
     )
 
 async def cmd_clearcode(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
-        return
+    if update.effective_user.id != ADMIN_ID: return
     _data["settings"]["fixed_refer_code"] = ""
     _data["settings"]["force_fixed_code"] = False
-    await save_data()
+    asyncio.create_task(save_data())
     await update.message.reply_text("✅ Cleared.")
 
 # ════════════════════════════════════════════════════════════════════
-# PANEL INPUT HANDLERS
+# PANEL INPUT HANDLERS (Bulk Support Added)
 # ════════════════════════════════════════════════════════════════════
 async def receive_panel_add(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-    raw = update.message.text or ""
-    logging.info(f"receive_panel_add uid={uid} raw={raw}")
-    url = parse_firebase_link(raw)
-    if not url:
+    text = update.message.text or ""
+    lines = text.split('\n')
+    added = []
+    u = get_user(uid)
+
+    for line in lines:
+        line = line.strip()
+        if not line: continue
+        url = parse_firebase_link(line)
+        if url and url not in u.get("own_panels", []):
+            u.setdefault("own_panels", []).append(url)
+            added.append(url)
+
+    if not added:
         await update.message.reply_text(
-            f"{em(E_CROSS)} Invalid firebase URL. Dobara bhejo:",
+            f"{em(E_CROSS)} No valid new firebase URL(s) found. Dobara bhejo:",
             parse_mode="HTML",
-            reply_markup=kb_cancel(),
         )
         return ASK_PANEL_ADD
-    u = get_user(uid)
-    panels = u.setdefault("own_panels", [])
-    if url in panels:
-        await update.message.reply_text(
-            f"{em(E_WARN)} Panel already added:\n<code>{url}</code>",
-            parse_mode="HTML",
-            reply_markup=main_menu(uid),
-        )
-        return ConversationHandler.END
-    panels.append(url)
-    await save_data()
+
+    asyncio.create_task(save_data())
     await update.message.reply_text(
-        f"{em(E_CHECK)} Panel added:\n<code>{url}</code>",
-        parse_mode="HTML",
-        reply_markup=main_menu(uid),
+        f"{em(E_CHECK)} Added <b>{len(added)}</b> panel(s):\n" + "\n".join(added),
+        parse_mode="HTML", reply_markup=main_menu(uid),
     )
     return ConversationHandler.END
 
 async def adm_receive_add_panel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
-        return ConversationHandler.END
-    raw = update.message.text or ""
-    logging.info(f"adm_receive_add_panel raw={raw}")
-    url = parse_firebase_link(raw)
-    if not url:
-        await update.message.reply_text("❌ Invalid URL. Dobara:", reply_markup=kb_cancel())
-        return ADM_ADD_PANEL
+    if update.effective_user.id != ADMIN_ID: return ConversationHandler.END
+    text = update.message.text or ""
+    lines = text.split('\n')
+    added = []
     gp = _data["settings"].setdefault("global_panels", [])
-    if url in gp:
-        await update.message.reply_text("Already exists.", reply_markup=main_menu(ADMIN_ID))
-        return ConversationHandler.END
-    gp.append(url)
-    await save_data()
+
+    for line in lines:
+        line = line.strip()
+        if not line: continue
+        url = parse_firebase_link(line)
+        if url and url not in gp:
+            gp.append(url)
+            added.append(url)
+
+    if not added:
+        await update.message.reply_text("❌ No valid new URL(s) found. Dobara:")
+        return ADM_ADD_PANEL
+
+    asyncio.create_task(save_data())
     await update.message.reply_text(
-        f"{em(E_CHECK)} Global panel added:\n<code>{url}</code>",
+        f"{em(E_CHECK)} Added <b>{len(added)}</b> Global panel(s):\n" + "\n".join(added),
         parse_mode="HTML",
-        reply_markup=main_menu(ADMIN_ID),
     )
     return ConversationHandler.END
 
 async def adm_receive_broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
-        return ConversationHandler.END
+    if update.effective_user.id != ADMIN_ID: return ConversationHandler.END
     msg = update.message.text or ""
     users = list(_data.get("users", {}).keys())
     sent = fail = 0
     status = await update.message.reply_text(f"Sending to {len(users)} users...")
     for u_str in users:
         try:
-            await ctx.bot.send_message(
-                int(u_str), f"📣 <b>Admin:</b>\n\n{msg}", parse_mode="HTML"
-            )
+            await ctx.bot.send_message(int(u_str), f"📣 <b>Admin:</b>\n\n{msg}",
+                                        parse_mode="HTML")
             sent += 1
             await asyncio.sleep(0.04)
         except Exception:
@@ -1023,15 +942,13 @@ async def adm_receive_broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # CANCEL / UNKNOWN
 # ════════════════════════════════════════════════════════════════════
 async def cancel_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "❌ Cancelled.", reply_markup=main_menu(update.effective_user.id)
-    )
+    await update.message.reply_text("❌ Cancelled.",
+                                     reply_markup=main_menu(update.effective_user.id))
     return ConversationHandler.END
 
 async def unknown(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "👇 Button se select karo:", reply_markup=main_menu(update.effective_user.id)
-    )
+    await update.message.reply_text("👇 Button se select karo:",
+                                     reply_markup=main_menu(update.effective_user.id))
 
 # ════════════════════════════════════════════════════════════════════
 # SETUP
@@ -1054,13 +971,8 @@ async def post_shutdown(app):
         await _session.close()
 
 def main():
-    if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN is missing")
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(message)s",
-    )
+    logging.basicConfig(level=logging.INFO,
+                         format="%(asctime)s [%(levelname)s] %(message)s")
 
     app = (
         Application.builder()
@@ -1083,24 +995,25 @@ def main():
             MessageHandler(filters.Regex(f"^{re.escape(BTN_MYCODE)}$"), btn_set_code),
             MessageHandler(filters.Regex(f"^{re.escape(BTN_PANELS)}$"), btn_my_panels),
             MessageHandler(filters.Regex(f"^{re.escape(BTN_ADMIN)}$"), btn_admin_panel),
+            CallbackQueryHandler(callback), # <--- FIX: Added CallbackQueryHandler here
         ],
         states={
-            ASK_CODE:          [MessageHandler(NOT_BTN, receive_code)],
-            ASK_PANEL_ADD:     [MessageHandler(NOT_BTN, receive_panel_add)],
-            ADM_ADD_PANEL:     [MessageHandler(NOT_BTN, adm_receive_add_panel)],
+            ASK_CODE:        [MessageHandler(NOT_BTN, receive_code),
+                              CallbackQueryHandler(callback)],
+            ASK_PANEL_ADD:   [MessageHandler(NOT_BTN, receive_panel_add),
+                              CallbackQueryHandler(callback)],
+            ADM_ADD_PANEL:   [MessageHandler(NOT_BTN, adm_receive_add_panel)],
             ADM_BROADCAST_MSG: [MessageHandler(NOT_BTN, adm_receive_broadcast)],
         },
         fallbacks=[
             CommandHandler("cancel", cancel_cmd),
-            CallbackQueryHandler(callback),
             MessageHandler(filters.Regex(f"^{re.escape(BTN_STATS)}$"), btn_stats),
             MessageHandler(filters.Regex(f"^{re.escape(BTN_HELP)}$"), btn_help),
             MessageHandler(filters.Regex(f"^{re.escape(BTN_ADMIN)}$"), btn_admin_panel),
+            CallbackQueryHandler(callback),
         ],
-        per_user=True,
-        per_chat=True,
-        allow_reentry=True,
-        conversation_timeout=600,
+        per_user=True, per_chat=True,
+        allow_reentry=True, conversation_timeout=600,
     )
 
     app.add_handler(conv)
@@ -1114,7 +1027,8 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, unknown))
 
     print(f"🚀 Running. Admin ID: {ADMIN_ID}")
-    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+    app.run_polling(drop_pending_updates=True,
+                    allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
     main()
